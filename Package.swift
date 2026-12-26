@@ -8,7 +8,7 @@ let package = Package(
         .library(name: "LayoutCore", targets: ["LayoutCore"])
     ],
     targets: [
-        .target(name: "LayoutCore"),
+        .target(name: "LayoutCore", resources: [.process("Resources")]),
         .testTarget(name: "LayoutCoreTests", dependencies: ["LayoutCore"])
     ]
 )
