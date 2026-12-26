@@ -18,9 +18,20 @@ The app waits when both languages still make sense, for example `her` and `ру�
 
 Use **Control–Option–Z** to undo an automatic switch while the caret is still at the end of that word. This shortcut is only registered while an edit is reversible. **Pause correction** stops observation and is remembered across relaunches. **Quit** stops the process. The app does not add a login item.
 
+## Double Shift
+
+Tap and release Shift twice quickly, using either side. The second press must start within 320 ms of the first release. No other key or click may intervene.
+
+- If you selected text, only that selection changes and it stays selected.
+- Otherwise the command converts everything from the start of the field up to the caret, including previous lines. Text after the caret stays intact.
+- The command swaps the physical positions in both directions, even for short or ambiguous words. For example, `lf` becomes `да` and `руддщ` becomes `hello`. Repeat the gesture to reverse it. It switches the input source to match the last converted word.
+- Punctuation keys that produce Russian letters also swap, such as `,` ↔ `б` and `.` ↔ `ю`. Spaces, newlines, emoji and digits stay intact. Direct text replacement can change rich formatting. Embedded attachments are skipped.
+
+Long or multiline edits require a native writable selection. Editors that accept only the Unicode input fallback must accept the whole change as a single event. This fallback skips control characters, tabs, line breaks, truncated payloads and anything over 256 UTF-16 units. It never uses the clipboard.
+
 ## Privacy and compatibility
 
-The service uses macOS Accessibility notifications for the focused editor. It has no global keystroke listener, network client, clipboard fallback or typing history. It reads a bounded active word and its immediate boundaries, verifies the exact selection before replacing it and keeps a transient fingerprint to detect changes. Pause it in any app where you do not want automatic edits.
+The service uses macOS Accessibility notifications for the focused editor. A modifier-only listener recognizes double Shift. Aggregate event counters detect interruptions without reading key values. Automatic correction reads a bounded active word and its immediate boundaries. An explicit double Shift reads the requested range. Both paths verify the selection and keep only transient state. There is no network client, clipboard fallback or typing history. Pause it in any app where you do not want automatic edits.
 
 - Ordinary text areas, search fields, web forms, message boxes and code editors are eligible across apps. Secure Input, password fields, common terminals and password managers are excluded. The app depends on editors correctly exposing protected fields to macOS.
 - The service checks that the foreground field supports a bounded text read and a writable selection. If the editor cannot write selected text directly, the service can send one Unicode replacement to the same foreground process after verifying the exact selection. It confirms the change before switching layouts. There are no blind deletes or repeated writes.

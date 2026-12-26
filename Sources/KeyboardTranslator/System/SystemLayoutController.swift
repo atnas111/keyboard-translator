@@ -27,6 +27,7 @@ final class SystemLayoutController {
     private var pendingWrite: DispatchWorkItem?
     private var focusCheck: Timer?
     private var editCheck: Timer?
+    private var lastCheckedKeyCount: UInt32 = 0
     private var previous: TextCursor?
     private var run: WordRun?
     private var manualEdit: UUID?
@@ -201,16 +202,22 @@ final class SystemLayoutController {
         }
         if pid != frontPID { helperObserver = makeObserver(pid) }
         let observer = pid == frontPID ? appObserver : helperObserver
-        let notifications = Self.editNotifications.map { watch(observer, focused, $0) }
+        for name in Self.editNotifications { _ = watch(observer, focused, name) }
         field = editor
         previous = editor.cursor()
-        if !notifications.contains(true) {
-            // Some editors allow reading the caret but cannot post notifications.
-            // Only check their cursor during recent typing, never capture keys.
-            editCheck = Timer.scheduledTimer(withTimeInterval: 0.035, repeats: true) { [weak self] _ in
-                guard CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 0.2
-                else { return }
-                MainActor.assumeIsolated { self?.processEdit() }
+        // Some hosts accept observer registration but skip notifications.
+        // Reconcile once after a new key if the editor hasn't notified us.
+        // The aggregate counter gives no information about which key was typed.
+        lastCheckedKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+        editCheck = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let count = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+                guard count != self.lastCheckedKeyCount else { return }
+                let elapsed = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+                guard elapsed >= 0.008 else { return }
+                self.lastCheckedKeyCount = count
+                self.processEdit()
             }
         }
         onStatusChange?("Ready in the focused text field")
@@ -222,7 +229,9 @@ final class SystemLayoutController {
             focusChanged()
             return
         }
-        guard let field, CFEqual(element, field.element), pendingEdit == nil,
+        // Some apps post the notification on the parent instead of the field.
+        // The notification is just a signal; we still read only the verified editor.
+        guard field != nil, pendingEdit == nil,
               pendingWrite == nil, manualEdit == nil else { return }
         let job = DispatchWorkItem { [weak self] in
             self?.pendingEdit = nil
@@ -236,13 +245,13 @@ final class SystemLayoutController {
         guard isRunning, let field, pendingWrite == nil, manualEdit == nil, let frontPID,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
         guard let cursor = field.cursor() else {
-            previous = nil
-            clearWord()
+            clearField()
             return
         }
         let edit = cursor.edit(since: previous)
         previous = cursor
         if edit == .duplicate { return }
+        lastCheckedKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
         guard case let .insertion(at: offset) = edit, let layout = InputSources.current,
               NSEvent.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
             clearWord()
