@@ -22,8 +22,9 @@ Use **Control–Option–Z** to undo an automatic switch while the caret is stil
 
 The service uses macOS Accessibility notifications for the focused editor. It has no global keystroke listener, network client, clipboard fallback or typing history. It reads a bounded active word and its immediate boundaries, verifies the exact selection before replacing it and keeps a transient fingerprint to detect changes. Pause it in any app where you do not want automatic edits.
 
-- Secure Input, password fields, search fields and common terminals, password managers and code editors are excluded. The app depends on editors correctly exposing protected fields to macOS.
-- An editor must report incremental value or selection changes, text ranges and a writable selection. Some web and custom editors do not support this. If edits arrive as a batch, the app leaves them alone because a paste looks the same. Rapid edits can race an Accessibility update.
+- Ordinary text areas, search fields, web forms, message boxes and code editors are eligible across apps. Secure Input, password fields, common terminals and password managers are excluded. The app depends on editors correctly exposing protected fields to macOS.
+- The service checks that the foreground field supports a bounded text read and a writable selection. If the editor cannot write selected text directly, the service can send one Unicode replacement to the same foreground process after verifying the exact selection. It confirms the change before switching layouts. There are no blind deletes or repeated writes.
+- In supporting [Electron apps](https://www.electronjs.org/docs/latest/tutorial/accessibility), the service requests the accessibility tree. For editors without notifications, it checks the caret during recent typing. Some custom editors expose too little information for safe edits. Batches that look like pasted text are skipped. Rapid edits can race an Accessibility update.
 - Start at the beginning of a field or immediately after whitespace. Pasting, moving the caret, changing the layout manually or editing the middle of a word cancels the current attempt. The service never rewrites an entire document.
 - Only one switch is allowed per word. Names, slang and unfamiliar abbreviations can still trigger mistakes. Running multiple layout switchers simultaneously can cause conflicting edits.
 
@@ -39,7 +40,20 @@ Scripts/build-app.sh
 
 The build produces `dist/Keyboard Translator.zip`. Unzip it and move the application to a stable location such as your user Applications folder. This is a locally ad-hoc signed build for development. It has no Developer ID notarization. Replacing it with another build may require removing and re-adding the Accessibility entry. Quit the old version before replacing it.
 
-The release test suite reports warm detector latency over 12,000 synthetic decisions. It also exercises AppKit selection replacement using a native text view and a simulated input source. Actual cross-app notification delivery and macOS source changes require the live TextEdit check above.
+The release test suite reports warm detector latency over 12,000 synthetic decisions. It also exercises AppKit selection replacement using a native text view and a simulated input source.
+
+## Live verification
+
+With the installed service running, these commands query its status and test both directions across a real process boundary.
+
+```sh
+"$HOME/Applications/Keyboard Translator.app/Contents/MacOS/KeyboardTranslator" --status
+Scripts/check-live.sh
+```
+
+The status command returns the service state without any typed content. If it reports missing access while System Settings shows an enabled switch, the permission may still refer to the signature of an older build. Remove the stale entry with the minus button and add the installed app again.
+
+The optional integration check opens a temporary native editor for about four seconds. Leave it focused. It inserts synthetic letters into its own field using the currently selected layout, checks both actual macOS source changes and the resulting text, then closes. It never uses the clipboard or sends test input to another app. A successful test finishes in the starting layout. Check TextEdit separately using the steps above.
 
 ## How it works
 
