@@ -5,10 +5,13 @@ let package = Package(
     name: "KeyboardTranslator",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "LayoutCore", targets: ["LayoutCore"])
+        .library(name: "LayoutCore", targets: ["LayoutCore"]),
+        .executable(name: "KeyboardTranslator", targets: ["KeyboardTranslator"])
     ],
     targets: [
         .target(name: "LayoutCore", resources: [.process("Resources")]),
-        .testTarget(name: "LayoutCoreTests", dependencies: ["LayoutCore"])
+        .executableTarget(name: "KeyboardTranslator", dependencies: ["LayoutCore"]),
+        .testTarget(name: "LayoutCoreTests", dependencies: ["LayoutCore"]),
+        .testTarget(name: "KeyboardTranslatorTests", dependencies: ["KeyboardTranslator", "LayoutCore"])
     ]
 )
