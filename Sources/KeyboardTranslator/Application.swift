@@ -11,12 +11,16 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var item: NSStatusItem!
     private var permissionCheck: Timer?
+    private var statusObserver: NSObjectProtocol?
     private var status = "Waiting for a text field"
     private var paused = UserDefaults.standard.bool(forKey: "paused") {
         didSet { UserDefaults.standard.set(paused, forKey: "paused") }
     }
 
     static func main() {
+        if CommandLine.arguments.contains("--status") {
+            exit(ServiceStatus.printSnapshot() ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--self-check") {
             let detector = LayoutDetector()
             let ok = detector.isReady &&
@@ -45,6 +49,10 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateIcon()
         }
         refresh()
+        statusObserver = ServiceStatus.serve { [weak self] in
+            guard let self else { return "Stopping" }
+            return self.controller.isRunning ? "Running · " + self.status : self.status
+        }
         // Permission changes don't reliably generate a workspace notification.
         // This timer never reads text. Edits are delivered by AX notifications.
         permissionCheck = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -58,6 +66,7 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionCheck?.invalidate()
+        if let statusObserver { DistributedNotificationCenter.default().removeObserver(statusObserver) }
         controller.stop()
     }
 
