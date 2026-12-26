@@ -60,11 +60,13 @@ With the installed service running, these commands query its status and test bot
 ```sh
 "$HOME/Applications/Keyboard Translator.app/Contents/MacOS/KeyboardTranslator" --status
 Scripts/check-live.sh
+Scripts/check-live.sh --field
+Scripts/check-live.sh --search
 ```
 
 The status command returns the service state without any typed content. If it reports missing access while System Settings shows an enabled switch, the permission may still refer to the signature of an older build. Remove the stale entry with the minus button and add the installed app again.
 
-The optional integration check opens a temporary native editor for about four seconds. Leave it focused. It inserts synthetic letters into its own field using the currently selected layout, checks both actual macOS source changes and the resulting text, then closes. It never uses the clipboard or sends test input to another app. A successful test finishes in the starting layout. Check TextEdit separately using the steps above.
+Each optional integration check opens a temporary native editor for about four seconds. Leave it focused. The default checks a text area, `--field` a single-line text field and `--search` a search box. The test inserts synthetic letters into its own field using the currently selected layout, checks both actual macOS source changes and the resulting text, then closes. It never uses the clipboard or sends test input to another app. A successful test finishes in the starting layout. Check TextEdit separately using the steps above.
 
 ## How it works
 

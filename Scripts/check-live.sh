@@ -23,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 swiftc -parse-as-library Tools/Integration/EditorProbe.swift -o "$app/Contents/MacOS/EditorProbe"
-"$app/Contents/MacOS/EditorProbe" &
+"$app/Contents/MacOS/EditorProbe" "$@" &
 probe=$!
 sleep 0.8
 "$service" --status || true

@@ -10,7 +10,7 @@ import Carbon
 final class EditorProbe: NSObject, NSApplicationDelegate {
     private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 110),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
-    private let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 440, height: 110))
+    private var editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 440, height: 110))
     private var iteration = 0
     private var switchedAt = [Int]()
     private var firstWord = false
@@ -34,17 +34,35 @@ final class EditorProbe: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "Keyboard Translator · Integration test"
-        editor.isRichText = false
-        editor.font = .systemFont(ofSize: 24)
-        editor.textContainerInset = NSSize(width: 20, height: 20)
+        let mode = CommandLine.arguments.dropFirst().first ?? "--area"
+        let input: NSView
+        switch mode {
+        case "--field", "--search":
+            let frame = NSRect(x: 20, y: 38, width: 400, height: 34)
+            let field = mode == "--search" ? NSSearchField(frame: frame) : NSTextField(frame: frame)
+            field.font = .systemFont(ofSize: 21)
+            window.contentView?.addSubview(field)
+            input = field
+        case "--area":
+            editor.isRichText = false
+            editor.font = .systemFont(ofSize: 24)
+            editor.textContainerInset = NSSize(width: 20, height: 20)
+            window.contentView = editor
+            input = editor
+        default: finish("Choose --area, --field or --search", 2)
+        }
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(input)
+        NSApp.activate()
+        guard let textView = window.firstResponder as? NSTextView else {
+            finish("Skipped · no active field editor", 2)
+        }
+        editor = textView
         editor.isAutomaticTextReplacementEnabled = false
         editor.isAutomaticSpellingCorrectionEnabled = false
         editor.isAutomaticTextCompletionEnabled = false
-        window.contentView = editor
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(editor)
-        NSApp.activate()
+        print("Testing", mode)
         DispatchQueue.main.asyncAfter(deadline: .now()+1.0) { self.tick() }
     }
 
