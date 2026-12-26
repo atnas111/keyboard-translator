@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Keyboard Translator</string>
+    <key>CFBundleDisplayName</key><string>Keyboard Translator</string>
+    <key>CFBundleIdentifier</key><string>com.atnas111.KeyboardTranslator</string>
+    <key>CFBundleExecutable</key><string>KeyboardTranslator</string>
+    <key>CFBundleIconFile</key><string>KeyboardTranslator</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Correct the active word in a supported text field and switch between ABC and Russian while you type.</string>
+</dict>
+</plist>

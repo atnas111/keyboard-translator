@@ -17,6 +17,18 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     static func main() {
+        if CommandLine.arguments.contains("--self-check") {
+            let detector = LayoutDetector()
+            let ok = detector.isReady &&
+                detector.correction(for: "ghb", layout: .english)?.replacement == "при" &&
+                detector.correction(for: "рудд", layout: .russian)?.replacement == "hell"
+            print("Offline dictionaries and prefix checks:", ok ? "OK" : "failed")
+            for layout in TypingLayout.allCases {
+                print(layout.rawValue, InputSources.enabled(layout) == nil ? "unavailable" : "enabled")
+            }
+            if !ok { exit(1) }
+            return
+        }
         let app = NSApplication.shared
         let delegate = Application()
         app.setActivationPolicy(.accessory)
@@ -67,14 +79,8 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateIcon() {
         let label = "Keyboard Translator · " + status
         guard let button = item?.button else { return }
-        let symbol = controller.isRunning ? "keyboard" : "keyboard.badge.ellipsis"
-        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label) {
-            image.isTemplate = true
-            button.image = image
-            button.title = ""
-        } else {
-            button.title = "AЯ"
-        }
+        button.title = controller.isRunning ? "A⇄Я" : "A·Я"
+        button.setAccessibilityLabel(label)
         button.toolTip = label
     }
 

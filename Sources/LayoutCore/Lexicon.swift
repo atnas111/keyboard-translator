@@ -16,8 +16,8 @@ struct Lexicon {
 
     init(resource: String) {
         // App bundles carry the lexicons directly. SwiftPM clients use Bundle.module.
-        let url = Bundle.main.url(forResource: resource, withExtension: "lexicon")
-            ?? Bundle.module.url(forResource: resource, withExtension: "lexicon")
+        let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
+        let url = bundle.url(forResource: resource, withExtension: "lexicon")
         self.init(data: url.flatMap { try? Data(contentsOf: $0) } ?? Data())
     }
 
