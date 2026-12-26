@@ -29,6 +29,9 @@ final class SystemLayoutController {
     private var editCheck: Timer?
     private var previous: TextCursor?
     private var run: WordRun?
+    private var manualEdit: UUID?
+    private lazy var doubleShift = DoubleShift { [weak self] in self?.swapSelectionOrPrefix() }
+    private(set) var doubleShiftActive = false
     private lazy var undoShortcut = UndoShortcut { [weak self] in _ = self?.undoLastCorrection() }
 
     private struct WordRun {
@@ -53,6 +56,7 @@ final class SystemLayoutController {
             return false
         }
         isRunning = true
+        doubleShiftActive = doubleShift.start()
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -79,6 +83,8 @@ final class SystemLayoutController {
 
     func stop() {
         isRunning = false
+        doubleShift.stop()
+        doubleShiftActive = false
         if let workspaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver) }
         if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver) }
         workspaceObserver = nil
@@ -96,6 +102,7 @@ final class SystemLayoutController {
     }
 
     private func clearField() {
+        manualEdit = nil
         editCheck?.invalidate()
         editCheck = nil
         pendingEdit?.cancel()
@@ -215,7 +222,8 @@ final class SystemLayoutController {
             focusChanged()
             return
         }
-        guard let field, CFEqual(element, field.element), pendingEdit == nil, pendingWrite == nil else { return }
+        guard let field, CFEqual(element, field.element), pendingEdit == nil,
+              pendingWrite == nil, manualEdit == nil else { return }
         let job = DispatchWorkItem { [weak self] in
             self?.pendingEdit = nil
             self?.processEdit()
@@ -225,7 +233,7 @@ final class SystemLayoutController {
     }
 
     private func processEdit() {
-        guard isRunning, let field, pendingWrite == nil, let frontPID,
+        guard isRunning, let field, pendingWrite == nil, manualEdit == nil, let frontPID,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
         guard let cursor = field.cursor() else {
             previous = nil
@@ -252,6 +260,41 @@ final class SystemLayoutController {
         run = WordRun(start: start, layout: layout, fingerprint: token.hashValue, phase: phase)
         guard phase == .typing, let correction = detector.correction(for: token, layout: layout) else { return }
         replace(token, with: correction.replacement, target: correction.target, in: field, at: cursor, undo: false)
+    }
+
+    /// Only a deliberate double tap can extend a read beyond the active word.
+    /// Discard delayed results if the editor or input source has since changed.
+    private func swapSelectionOrPrefix() {
+        guard isRunning, manualEdit == nil, pendingWrite == nil, !IsSecureEventInputEnabled() else { return }
+        reconcileFocus()
+        guard let editor = field, let pid = frontPID, let layout = InputSources.current,
+              isCurrent(editor, layout) else { return }
+        pendingEdit?.cancel()
+        pendingEdit = nil
+        clearWord()
+        let token = UUID()
+        manualEdit = token
+        ManualCorrection.perform(in: editor, targetPID: pid, stillFocused: { [weak self] in
+            guard let self, self.manualEdit == token else { return false }
+            return self.isCurrent(editor, layout)
+        }) { [weak self] target in
+            guard let self, self.manualEdit == token else { return }
+            self.manualEdit = nil
+            self.previous = nil
+            guard self.isCurrent(editor, layout) else { return }
+            self.previous = editor.cursor()
+            guard let target else {
+                self.onStatusChange?("No convertible text or unsupported selection")
+                return
+            }
+            if target != layout {
+                guard let source = InputSources.enabled(target), TISSelectInputSource(source) == noErr else {
+                    self.onStatusChange?("Text converted, but macOS could not switch layouts")
+                    return
+                }
+            }
+            self.onStatusChange?("Double Shift · " + (target == .english ? "ABC" : "Russian"))
+        }
     }
 
     @discardableResult

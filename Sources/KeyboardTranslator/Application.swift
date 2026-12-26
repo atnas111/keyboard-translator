@@ -108,6 +108,10 @@ final class Application: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                   action: #selector(togglePause), keyEquivalent: "")
         toggle.target = self
         if controller.isRunning {
+            let shortcut = controller.doubleShiftActive
+                ? "⇧ ⇧  Convert selection or text before cursor"
+                : "Double Shift unavailable"
+            menu.addItem(withTitle: shortcut, action: nil, keyEquivalent: "")
             menu.addItem(withTitle: "Undo current word with ⌃⌥Z", action: nil, keyEquivalent: "")
         }
         menu.addItem(.separator())
