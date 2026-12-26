@@ -54,21 +54,84 @@ struct LiveCorrectionTests {
         #expect(!read)
     }
 
-    @Test func protectedUnknownAndSearchFieldsAreIgnored() {
+    @Test func acceptsEditorsSearchBoxesAndEditableWebControls() {
         #expect(LiveCorrectionPolicy.permits(role: kAXTextAreaRole, subrole: nil, protected: false))
         #expect(LiveCorrectionPolicy.permits(role: kAXTextFieldRole, subrole: nil, protected: false))
+        #expect(LiveCorrectionPolicy.permits(role: kAXTextFieldRole, subrole: kAXSearchFieldSubrole, protected: false))
+        #expect(LiveCorrectionPolicy.permits(role: kAXComboBoxRole, subrole: nil, protected: false))
+        #expect(LiveCorrectionPolicy.permits(role: "AXWebArea", subrole: nil, protected: false, editable: true))
+        #expect(LiveCorrectionPolicy.permits(role: kAXGroupRole, subrole: nil, protected: false, editable: true))
+    }
+
+    @Test func skipsProtectedStaticAndTerminalFields() {
         #expect(!LiveCorrectionPolicy.permits(role: kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole, protected: false))
-        #expect(!LiveCorrectionPolicy.permits(role: kAXTextFieldRole, subrole: kAXSearchFieldSubrole, protected: false))
+        #expect(!LiveCorrectionPolicy.permits(role: kAXTextAreaRole, subrole: nil, protected: false, editable: false))
+        #expect(!LiveCorrectionPolicy.permits(role: "AXWebArea", subrole: nil, protected: false))
+        #expect(!LiveCorrectionPolicy.permits(role: kAXTextFieldRole, subrole: nil, protected: false,
+                                             identifier: "login-password"))
+        #expect(!LiveCorrectionPolicy.permits(role: kAXTextAreaRole, subrole: nil, protected: false,
+                                             identifier: "xterm-helper-textarea"))
         #expect(!LiveCorrectionPolicy.permits(role: kAXTextAreaRole, subrole: nil, protected: true))
         #expect(!LiveCorrectionPolicy.permits(role: kAXStaticTextRole, subrole: nil, protected: false))
     }
 
-    @Test func skipsTerminalsCodeEditorsAndPasswordManagers() {
+    @Test func permitsEditorsAndBrowsersButSkipsTerminalsAndPasswordManagers() {
         let blocked = ["", "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
-                       "com.apple.dt.Xcode", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
                        "com.apple.Passwords", "com.1password.1password", "com.bitwarden.desktop"]
         for bundle in blocked { #expect(!LiveCorrectionPolicy.permits(app: bundle)) }
-        #expect(LiveCorrectionPolicy.permits(app: "com.apple.TextEdit"))
-        #expect(LiveCorrectionPolicy.permits(app: "com.apple.Notes"))
+        let allowed = ["com.apple.TextEdit", "com.apple.Notes", "com.apple.Safari", "com.google.Chrome",
+                       "com.apple.dt.Xcode", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92"]
+        for bundle in allowed { #expect(LiveCorrectionPolicy.permits(app: bundle)) }
+    }
+
+    private func range(_ location: Int, _ length: Int = 0) throws -> AXValue {
+        var value = CFRange(location: location, length: length)
+        return try #require(AXValueCreate(.cfRange, &value))
+    }
+
+    @Test func acceptsBothAXRangeEncodingsAndRejectsInconsistentSelections() throws {
+        let caret = try range(4)
+        let selection = try range(1, 3)
+        var fields: [String: AnyObject] = [
+            kAXRoleAttribute: kAXTextAreaRole as NSString,
+            kAXNumberOfCharactersAttribute: NSNumber(value: 4),
+            kAXFocusedAttribute: NSNumber(value: true),
+            kAXSelectedTextRangeAttribute: caret
+        ]
+        #expect(FocusedText.decodeCursor(fields) == cursor(4))
+        fields[kAXSelectedTextRangesAttribute] = [caret, selection] as NSArray
+        #expect(FocusedText.decodeCursor(fields) == nil)
+        fields[kAXSelectedTextRangesAttribute] = [selection] as NSArray
+        #expect(FocusedText.decodeCursor(fields) == nil)
+        fields[kAXSelectedTextRangeAttribute] = nil
+        #expect(FocusedText.decodeCursor(fields) == cursor(4, at: 1, selecting: 3))
+        fields[kAXSelectedTextRangesAttribute] = [try range(3, 5)] as NSArray
+        #expect(FocusedText.decodeCursor(fields) == nil)
+        fields[kAXSelectedTextRangesAttribute] = [caret] as NSArray
+        fields["AXProtectedContent"] = NSNumber(value: true)
+        #expect(FocusedText.decodeCursor(fields) == nil)
+        var timeout = AXError.cannotComplete
+        fields["AXProtectedContent"] = AXValueCreate(.axError, &timeout)
+        #expect(FocusedText.decodeCursor(fields) == nil)
+        var unavailable = AXError.attributeUnsupported
+        fields["AXProtectedContent"] = AXValueCreate(.axError, &unavailable)
+        #expect(FocusedText.decodeCursor(fields) == cursor(4))
+        fields["AXProtectedContent"] = nil
+        fields[kAXFocusedAttribute] = NSNumber(value: false)
+        #expect(FocusedText.decodeCursor(fields) == nil)
+    }
+
+    @Test func unicodeReplacementIsOneUnmodifiedKeyPair() throws {
+        // Construct events in memory. Do not post them to a process.
+        for token in ["при", "hell", "ПРИВЕТ"] {
+            let (down, up) = try #require(FocusedText.unicodeEvents(token))
+            #expect(down.type == .keyDown)
+            #expect(up.type == .keyUp)
+            #expect(down.flags.isEmpty && up.flags.isEmpty)
+        }
+        #expect(FocusedText.unicodeEvents("") == nil)
+        #expect(FocusedText.unicodeEvents("hello\n") == nil)
+        #expect(FocusedText.unicodeEvents("\u{7F}") == nil)
+        #expect(FocusedText.unicodeEvents(String(repeating: "а", count: 49)) == nil)
     }
 }

@@ -2,8 +2,7 @@ import AppKit
 import Carbon
 import LayoutCore
 
-/// Tracks just the focused editor and a bounded run of single-character edits.
-/// AX is event driven: text already typed into an unrelated window is ignored.
+/// Watch the focused editor only. Never subscribe to the global keystroke stream.
 @MainActor
 final class SystemLayoutController {
     static var hasAccessibilityAccess: Bool { AXIsProcessTrusted() }
@@ -19,10 +18,15 @@ final class SystemLayoutController {
     private let detector: LayoutDetector
     private var workspaceObserver: NSObjectProtocol?
     private var layoutObserver: NSObjectProtocol?
-    private var observer: AXObserver?
+    private var appObserver: AXObserver?
+    private var helperObserver: AXObserver?
     private var application: AXUIElement?
+    private var frontPID: pid_t?
     private var field: FocusedText?
     private var pendingEdit: DispatchWorkItem?
+    private var pendingWrite: DispatchWorkItem?
+    private var focusCheck: Timer?
+    private var editCheck: Timer?
     private var previous: TextCursor?
     private var run: WordRun?
     private lazy var undoShortcut = UndoShortcut { [weak self] in _ = self?.undoLastCorrection() }
@@ -35,9 +39,7 @@ final class SystemLayoutController {
         let phase: Phase
     }
 
-    init(detector: LayoutDetector) {
-        self.detector = detector
-    }
+    init(detector: LayoutDetector) { self.detector = detector }
 
     @discardableResult
     func start() -> Bool {
@@ -53,8 +55,9 @@ final class SystemLayoutController {
         isRunning = true
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.observeFrontmostApp() }
+        ) { [weak self] note in
+            let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.attach(to: activated ?? NSWorkspace.shared.frontmostApplication) }
         }
         let changed = kTISNotifySelectedKeyboardInputSourceChanged as String
         layoutObserver = DistributedNotificationCenter.default().addObserver(
@@ -64,7 +67,13 @@ final class SystemLayoutController {
                 if let self, self.run?.layout != InputSources.current { self.clearWord() }
             }
         }
-        observeFrontmostApp()
+        attach(to: NSWorkspace.shared.frontmostApplication)
+        // Browsers sometimes expose a new editor after activation, or replace
+        // their renderer without a corresponding AX focus notification.
+        focusCheck = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reconcileFocus() }
+        }
+        focusCheck?.tolerance = 0.1
         return true
     }
 
@@ -74,37 +83,48 @@ final class SystemLayoutController {
         if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver) }
         workspaceObserver = nil
         layoutObserver = nil
+        focusCheck?.invalidate()
+        focusCheck = nil
         detach()
     }
 
     private func clearWord() {
+        pendingWrite?.cancel()
+        pendingWrite = nil
         run = nil
         undoShortcut.unregister()
     }
 
-    private func detach() {
+    private func clearField() {
+        editCheck?.invalidate()
+        editCheck = nil
         pendingEdit?.cancel()
         pendingEdit = nil
         clearWord()
         previous = nil
-        field = nil
-        application = nil
-        if let observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        if let field, let observer = helperObserver ?? appObserver {
+            for name in Self.editNotifications {
+                AXObserverRemoveNotification(observer, field.element, name as CFString)
+            }
         }
-        observer = nil
+        if let helperObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(helperObserver), .commonModes)
+        }
+        helperObserver = nil
+        field = nil
     }
 
-    private func observeFrontmostApp() {
-        detach()
-        guard isRunning else { return }
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != getpid(), let bundle = app.bundleIdentifier,
-              LiveCorrectionPolicy.permits(app: bundle) else {
-            onStatusChange?("Paused in this app")
-            return
+    private func detach() {
+        clearField()
+        application = nil
+        frontPID = nil
+        if let appObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(appObserver), .commonModes)
         }
-        let pid = app.processIdentifier
+        appObserver = nil
+    }
+
+    private func makeObserver(_ pid: pid_t) -> AXObserver? {
         var token: AXObserver?
         let status = AXObserverCreate(pid, { _, element, notification, context in
             guard let context else { return }
@@ -113,21 +133,48 @@ final class SystemLayoutController {
                 controller.receive(notification as String, from: element)
             }
         }, &token)
-        guard status == .success, let token else {
-            onStatusChange?("Cannot observe this app")
+        guard status == .success, let token else { return nil }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(token), .commonModes)
+        return token
+    }
+
+    private func attach(to app: NSRunningApplication?) {
+        detach()
+        guard isRunning, let app else { return }
+        let pid = app.processIdentifier
+        frontPID = pid
+        guard pid != getpid(), let bundle = app.bundleIdentifier,
+              LiveCorrectionPolicy.permits(app: bundle) else {
+            onStatusChange?("Paused in this app")
             return
         }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.1)
-        observer = token
         application = appElement
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(token), .commonModes)
-        _ = watch(appElement, kAXFocusedUIElementChangedNotification)
-        _ = watch(appElement, kAXFocusedWindowChangedNotification)
+        // Electron supports this opt-in to publish the editable AX tree.
+        // Set it only on hosts that advertise the writable attribute.
+        let manual = "AXManualAccessibility" as CFString
+        var writable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(appElement, manual, &writable) == .success, writable.boolValue {
+            AXUIElementSetAttributeValue(appElement, manual, kCFBooleanTrue)
+        }
+        appObserver = makeObserver(pid)
+        _ = watch(appObserver, appElement, kAXFocusedUIElementChangedNotification)
+        _ = watch(appObserver, appElement, kAXFocusedWindowChangedNotification)
         focusChanged()
     }
 
-    private func watch(_ element: AXUIElement, _ notification: String) -> Bool {
+    private func reconcileFocus() {
+        guard isRunning else { return }
+        let active = NSWorkspace.shared.frontmostApplication
+        if active?.processIdentifier != frontPID {
+            attach(to: active)
+        } else if application != nil {
+            focusChanged()
+        }
+    }
+
+    private func watch(_ observer: AXObserver?, _ element: AXUIElement, _ notification: String) -> Bool {
         guard let observer else { return false }
         let result = AXObserverAddNotification(observer, element, notification as CFString,
                                                Unmanaged.passUnretained(self).toOpaque())
@@ -137,29 +184,29 @@ final class SystemLayoutController {
     private static let editNotifications = [kAXValueChangedNotification, kAXSelectedTextChangedNotification]
 
     private func focusChanged() {
-        pendingEdit?.cancel()
-        pendingEdit = nil
-        clearWord()
-        previous = nil
-        if let field, let observer {
-            for name in Self.editNotifications {
-                AXObserverRemoveNotification(observer, field.element, name as CFString)
-            }
-        }
-        field = nil
-        guard let application, let focused = FocusedText.focusedElement(in: application),
-              let editor = FocusedText(focused) else {
+        guard let application else { return }
+        let focused = FocusedText.focusedElement(in: application)
+        if let field, let focused, CFEqual(field.element, focused) { return }
+        clearField()
+        guard let focused, let editor = FocusedText(focused), let pid = editor.ownerPID else {
             onStatusChange?("Waiting for a supported text field")
             return
         }
-        let notifications = Self.editNotifications.map { watch(focused, $0) }
-        guard notifications.contains(true) else {
-            onStatusChange?("This field does not report edits")
-            return
-        }
+        if pid != frontPID { helperObserver = makeObserver(pid) }
+        let observer = pid == frontPID ? appObserver : helperObserver
+        let notifications = Self.editNotifications.map { watch(observer, focused, $0) }
         field = editor
         previous = editor.cursor()
-        onStatusChange?("Watching the focused text field")
+        if !notifications.contains(true) {
+            // Some editors allow reading the caret but cannot post notifications.
+            // Only check their cursor during recent typing, never capture keys.
+            editCheck = Timer.scheduledTimer(withTimeInterval: 0.035, repeats: true) { [weak self] _ in
+                guard CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 0.2
+                else { return }
+                MainActor.assumeIsolated { self?.processEdit() }
+            }
+        }
+        onStatusChange?("Ready in the focused text field")
     }
 
     private func receive(_ notification: String, from element: AXUIElement) {
@@ -168,9 +215,7 @@ final class SystemLayoutController {
             focusChanged()
             return
         }
-        guard let field, CFEqual(element, field.element), pendingEdit == nil else { return }
-        // Read after the current AX callback has returned, when a paired
-        // selection/value update has settled. No debounce or space required.
+        guard let field, CFEqual(element, field.element), pendingEdit == nil, pendingWrite == nil else { return }
         let job = DispatchWorkItem { [weak self] in
             self?.pendingEdit = nil
             self?.processEdit()
@@ -180,10 +225,8 @@ final class SystemLayoutController {
     }
 
     private func processEdit() {
-        var pid: pid_t = 0
-        guard isRunning, let field, let application,
-              AXUIElementGetPid(application, &pid) == .success,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        guard isRunning, let field, pendingWrite == nil, let frontPID,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
         guard let cursor = field.cursor() else {
             previous = nil
             clearWord()
@@ -211,38 +254,80 @@ final class SystemLayoutController {
         replace(token, with: correction.replacement, target: correction.target, in: field, at: cursor, undo: false)
     }
 
-    /// Convert the entire active word back, including keys typed since the
-    /// mid-word fix. No copy of the user's previous text is kept.
     @discardableResult
     func undoLastCorrection() -> Bool {
-        guard isRunning, let field, let run, run.phase == .corrected,
+        guard isRunning, pendingWrite == nil, let field, let run, run.phase == .corrected,
               let cursor = field.cursor(), cursor == previous,
               let word = field.isolatedWord(from: run.start, to: cursor), word.hashValue == run.fingerprint,
-              InputSources.current == run.layout else {
-            clearWord()
-            return false
-        }
-        let original = KeyboardMapping.convert(word, from: run.layout)
-        return replace(word, with: original, target: run.layout.opposite, in: field, at: cursor, undo: true)
+              InputSources.current == run.layout else { return false }
+        return replace(word, with: KeyboardMapping.convert(word, from: run.layout),
+                       target: run.layout.opposite, in: field, at: cursor, undo: true)
+    }
+
+    private func isCurrent(_ editor: FocusedText, _ originalLayout: TypingLayout) -> Bool {
+        guard isRunning, let frontPID, let application,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID,
+              let focused = FocusedText.focusedElement(in: application), CFEqual(focused, editor.element)
+        else { return false }
+        return InputSources.current == originalLayout
     }
 
     @discardableResult
     private func replace(_ token: String, with replacement: String, target: TypingLayout,
                          in editor: FocusedText, at cursor: TextCursor, undo: Bool) -> Bool {
-        var pid: pid_t = 0
-        guard let application, let run, let source = InputSources.enabled(target),
-              AXUIElementGetPid(application, &pid) == .success,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              let focused = FocusedText.focusedElement(in: application), CFEqual(focused, editor.element),
-              InputSources.current == run.layout,
-              editor.replace(token, with: replacement, at: cursor) else {
+        guard let run, let source = InputSources.enabled(target), isCurrent(editor, run.layout) else {
             clearWord()
             return false
         }
-        self.run = WordRun(start: run.start, layout: target, fingerprint: replacement.hashValue,
-                           phase: undo ? .restored : .corrected)
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              TISSelectInputSource(source) == noErr else {
+        let stillFocused = { [weak self] in self?.isCurrent(editor, run.layout) == true }
+        let finish = { [weak self] in
+            self?.finishSwitch(to: target, source: source, original: run, replacement: replacement,
+                               undo: undo, in: editor) == true
+        }
+        switch editor.replace(token, with: replacement, at: cursor, ifFocused: stillFocused) {
+        case .changed:
+            return finish()
+        case .failed:
+            clearWord()
+            onStatusChange?("This field declined the edit")
+            return false
+        case .pending:
+            // A renderer or Unicode input event can finish asynchronously.
+            // Confirm the exact change before switching. Never repeat a write.
+            confirm(after: [10, 20, 40], check: {
+                editor.confirmReplacement(replacement, at: cursor, ifFocused: stillFocused)
+            }, success: { _ = finish() }, timeout: { [weak self] in
+                editor.restoreCaret(ifStillSelecting: token, at: cursor, ifFocused: stillFocused)
+                self?.clearWord()
+                self?.previous = nil
+                self?.onStatusChange?("Could not confirm the edit")
+            })
+            return true
+        }
+    }
+
+    private func confirm(after delays: ArraySlice<Int>, check: @escaping () -> Bool,
+                         success: @escaping () -> Void, timeout: @escaping () -> Void) {
+        guard let delay = delays.first else { timeout(); return }
+        let job = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingWrite = nil
+            if check() {
+                success()
+            } else {
+                self.confirm(after: delays.dropFirst(), check: check, success: success, timeout: timeout)
+            }
+        }
+        pendingWrite = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: job)
+    }
+
+    private func finishSwitch(to target: TypingLayout, source: TISInputSource, original: WordRun,
+                              replacement: String, undo: Bool, in editor: FocusedText) -> Bool {
+        guard isCurrent(editor, original.layout) else { clearWord(); return false }
+        run = WordRun(start: original.start, layout: target, fingerprint: replacement.hashValue,
+                      phase: undo ? .restored : .corrected)
+        guard TISSelectInputSource(source) == noErr else {
             clearWord()
             onStatusChange?("Word corrected, but macOS could not switch layouts")
             return false
