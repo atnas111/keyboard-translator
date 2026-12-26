@@ -25,3 +25,20 @@ import LayoutCore
     #expect(KeyboardMapping.layout(of: "Ъё") == .russian)
     #expect(KeyboardMapping.layout(of: "[") == .english)
 }
+
+@Test func manualSwapWorksInBothDirectionsAndPreservesUnmappedText() {
+    #expect(KeyboardMapping.swapLayouts("Ghbdtn! Руддщ! 123 🦊") == "Привет! Hello! 123 🦊")
+    #expect(KeyboardMapping.swapLayouts("ghbdtn vbh\nруддщ цщкдв") == "привет мир\nhello world")
+    #expect(KeyboardMapping.swapLayouts("her рук") == "рук her")
+    #expect(KeyboardMapping.swapLayouts("lf") == "да")
+    #expect(KeyboardMapping.swapLayouts("") == "")
+    let mixed = "ёЁъЪхХжЖэЭбБюЮ /\nGhbdtn, 👩🏽‍💻! Руддщ? 123"
+    #expect(KeyboardMapping.swapLayouts(KeyboardMapping.swapLayouts(mixed)) == mixed)
+}
+
+@Test func manualActionMatchesTheLastConvertedWord() {
+    #expect(KeyboardMapping.targetLayout(afterSwapping: "Ghbdtn Руддщ! 123") == .english)
+    #expect(KeyboardMapping.targetLayout(afterSwapping: "Ghbdtn vbh\n") == .russian)
+    #expect(KeyboardMapping.targetLayout(afterSwapping: "люблю") == .english)
+    #expect(KeyboardMapping.targetLayout(afterSwapping: "    123 🤝") == nil)
+}

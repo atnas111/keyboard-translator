@@ -19,6 +19,23 @@ public enum KeyboardMapping {
         return String(text.map { map[$0] ?? $0 })
     }
 
+    /// Explicit conversion bypasses the prediction thresholds. Each mapped
+    /// key swaps in either direction, including ABC punctuation keys that
+    /// produce Russian letters. Repeating the operation reverses it.
+    public static func swapLayouts(_ text: String) -> String {
+        String(text.map { toRussian[$0] ?? toEnglish[$0] ?? $0 })
+    }
+
+    /// Keep typing in the language of the last converted word, even if the
+    /// selected text was typed before a manual input-source change.
+    public static func targetLayout(afterSwapping original: String) -> TypingLayout? {
+        for key in original.reversed() where key.isLetter {
+            if toEnglish[key] != nil { return .english }
+            if toRussian[key] != nil { return .russian }
+        }
+        return original.contains(where: { toRussian[$0] != nil }) ? .russian : nil
+    }
+
     /// All characters must be consistent with a single layout. The token can be a prefix.
     public static func layout(of text: String) -> TypingLayout? {
         guard let first = text.first else { return nil }

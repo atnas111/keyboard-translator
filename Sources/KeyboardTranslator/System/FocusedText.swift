@@ -89,7 +89,7 @@ struct FocusedText {
 
     /// Missing setter support and a timeout are different. An ambiguous AX
     /// failure must never cause a second edit through a different mechanism.
-    private static func canWrite(_ attribute: String, on element: AXUIElement) -> Bool? {
+    static func canWrite(_ attribute: String, on element: AXUIElement) -> Bool? {
         var writable = DarwinBoolean(false)
         switch AXUIElementIsAttributeSettable(element, attribute as CFString, &writable) {
         case .success: return writable.boolValue
@@ -174,11 +174,11 @@ struct FocusedText {
     }
 
     func isolatedWord(from start: Int, to cursor: TextCursor) -> String? {
-        cursor.isolatedWord(from: start, read: text(at:length:))
+        cursor.isolatedWord(from: start) { text(at: $0, length: $1) }
     }
 
-    private func text(at location: Int, length: Int) -> String? {
-        guard location >= 0, (1...48).contains(length), !IsSecureEventInputEnabled() else { return nil }
+    func text(at location: Int, length: Int, limit: Int = 48) -> String? {
+        guard location >= 0, length > 0, length <= limit, !IsSecureEventInputEnabled() else { return nil }
         var range = CFRange(location: location, length: length)
         guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
         for key in [kAXStringForRangeParameterizedAttribute, kAXAttributedStringForRangeParameterizedAttribute] {
@@ -192,7 +192,7 @@ struct FocusedText {
         return nil
     }
 
-    private func select(_ location: Int, length: Int) -> Bool {
+    func select(_ location: Int, length: Int) -> Bool {
         var range = CFRange(location: location, length: length)
         guard let value = AXValueCreate(.cfRange, &range) else { return false }
         let selection: CFTypeRef = selectionAttribute == kAXSelectedTextRangeAttribute ? value : [value] as CFArray
@@ -266,10 +266,11 @@ struct FocusedText {
     }
 
     /// A single Unicode insertion, never multiple chunks. Reject truncation.
-    static func unicodeEvents(_ text: String) -> (CGEvent, CGEvent)? {
+    static func unicodeEvents(_ text: String, manual: Bool = false) -> (CGEvent, CGEvent)? {
         let units = Array(text.utf16)
-        guard (1...48).contains(units.count),
-              text.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+        let forbidden = (manual ? CharacterSet.newlines : .whitespacesAndNewlines).union(.controlCharacters)
+        guard (1...(manual ? 256 : 48)).contains(units.count),
+              text.rangeOfCharacter(from: forbidden) == nil,
               let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return nil }
         for event in [down, up] {
