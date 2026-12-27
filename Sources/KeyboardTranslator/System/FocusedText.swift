@@ -13,14 +13,22 @@ struct TextCursor: Equatable {
         case reset
     }
 
-    func edit(since previous: TextCursor?) -> Edit {
+    func edit(since previous: TextCursor?, recentKeyDowns: UInt32 = 0) -> Edit {
         guard let old = previous else { return .reset }
         if self == old { return .duplicate }
-        // A multi-character paste and several edits batched by the host look
-        // identical in AX. Leave both alone instead of rewriting pasted text.
-        guard selection == 0, old.selection == 0, count - 1 == old.count, offset - 1 == old.offset
+        let delta = count - old.count
+        // A renderer can combine several keystrokes into one snapshot. Do
+        // not treat a paste or an arbitrary value change as a burst of keys.
+        guard selection == 0, old.selection == 0, (1...4).contains(delta),
+              offset - old.offset == delta, delta == 1 || recentKeyDowns == UInt32(delta)
         else { return .reset }
         return .insertion(at: old.offset)
+    }
+
+    func isPartialUpdate(since previous: TextCursor?) -> Bool {
+        guard let old = previous, selection == 0, old.selection == 0 else { return false }
+        return (count == old.count + 1 && offset == old.offset)
+            || (count == old.count && offset == old.offset + 1)
     }
 
     /// Only read a bounded active word and at most one neighboring UTF-16
@@ -44,7 +52,7 @@ enum LiveCorrectionPolicy {
     }
 
     static func permits(role: String, subrole: String?, protected: Bool, editable: Bool? = nil,
-                        identifier: String? = nil) -> Bool {
+                        identifier: String? = nil, webRole: String? = nil) -> Bool {
         guard !protected, editable != false else { return false }
         let description = ((subrole ?? "") + " " + (identifier ?? "")).lowercased()
         guard !["password", "securetextfield", "terminal", "xterm"].contains(where: description.contains)
@@ -53,17 +61,19 @@ enum LiveCorrectionPolicy {
         case kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXSearchFieldSubrole: return true
         // Some contenteditable widgets expose an editable group. Never treat
         // an arbitrary web page or document as a text editor.
-        case kAXGroupRole, "AXWebArea": return editable == true
+        case kAXGroupRole: return editable == true || webRole == "textbox" || webRole == "searchbox"
+        case "AXWebArea": return editable == true
         default: return false
         }
     }
 }
 
 struct FocusedText {
-    enum WriteResult { case changed, pending, failed }
-
     let element: AXUIElement
     private let selectionAttribute: String
+    private(set) var useUnicode = false
+    private(set) var isWebContent = false
+    private(set) var observedOwner: pid_t?
 
     var ownerPID: pid_t? {
         var pid: pid_t = 0
@@ -78,13 +88,35 @@ struct FocusedText {
         return (result as! AXUIElement)
     }
 
-    init?(_ element: AXUIElement) {
+    init?(_ element: AXUIElement, useUnicode: Bool = false) {
         self.element = element
         AXUIElementSetMessagingTimeout(element, 0.1)
         let names = [kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute]
         guard let writable = names.first(where: { Self.canWrite($0, on: element) == true }) else { return nil }
         selectionAttribute = writable
-        guard cursor() != nil else { return nil }
+        guard cursor() != nil, let owner = ownerPID else { return nil }
+        observedOwner = owner
+        isWebContent = Self.insideWebArea(element) ||
+            EditorTransport.isWebKitRenderer(NSRunningApplication(processIdentifier: owner)?.bundleIdentifier)
+        self.useUnicode = useUnicode || isWebContent
+    }
+
+    /// Safari and embedded WKWebViews expose remote WebContent elements.
+    /// Walk roles only, once per focus change. Never request a page's value.
+    private static func insideWebArea(_ element: AXUIElement) -> Bool {
+        var node = element
+        for _ in 0..<24 {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+            node = value as! AXUIElement
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role) == .success,
+                  let name = role as? String else { return false }
+            if name == "AXWebArea" { return true }
+            if name == kAXWindowRole || name == kAXApplicationRole { break }
+        }
+        return false
     }
 
     /// Missing setter support and a timeout are different. An ambiguous AX
@@ -101,7 +133,7 @@ struct FocusedText {
     private static let attributes = [
         kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", kAXFocusedAttribute,
         kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute,
-        "AXEditable", kAXIdentifierAttribute
+        "AXEditable", kAXIdentifierAttribute, "AXDOMIdentifier", "AXARIARole"
     ]
 
     /// Check security, focus and caret in one round trip. Some providers only
@@ -154,7 +186,9 @@ struct FocusedText {
               LiveCorrectionPolicy.permits(role: role, subrole: fields[kAXSubroleAttribute] as? String,
                                            protected: fields["AXProtectedContent"] as? Bool == true,
                                            editable: fields["AXEditable"] as? Bool,
-                                           identifier: fields[kAXIdentifierAttribute] as? String),
+                                           identifier: [fields[kAXIdentifierAttribute], fields["AXDOMIdentifier"]]
+                                               .compactMap { $0 as? String }.joined(separator: " "),
+                                           webRole: fields["AXARIARole"] as? String),
               fields[kAXFocusedAttribute] as? Bool == true,
               let count = fields[kAXNumberOfCharactersAttribute] as? Int else { return nil }
         var range = decodeRange(fields[kAXSelectedTextRangeAttribute])
@@ -170,7 +204,15 @@ struct FocusedText {
 
     func cursor() -> TextCursor? {
         guard !IsSecureEventInputEnabled(), let fields = attributes() else { return nil }
-        return Self.decodeCursor(fields)
+        guard let cursor = Self.decodeCursor(fields) else { return nil }
+        // A Chromium contenteditable commonly starts as <p><br></p>. Its
+        // placeholder can count as a character even with the caret at zero.
+        // Replacing that break with the first letter is a real insertion.
+        if useUnicode, cursor.count == 1, cursor.offset == 0, cursor.selection == 0,
+           let placeholder = text(at: 0, length: 1), placeholder == "\n" || placeholder == "\u{2028}" {
+            return TextCursor(count: 0, offset: 0, selection: 0)
+        }
+        return cursor
     }
 
     func isolatedWord(from start: Int, to cursor: TextCursor) -> String? {
@@ -196,73 +238,10 @@ struct FocusedText {
         var range = CFRange(location: location, length: length)
         guard let value = AXValueCreate(.cfRange, &range) else { return false }
         let selection: CFTypeRef = selectionAttribute == kAXSelectedTextRangeAttribute ? value : [value] as CFArray
-        return AXUIElementSetAttributeValue(element, selectionAttribute as CFString, selection) == .success
-    }
-
-    // Once a write has been attempted, re-read only. An AX timeout can mean
-    // the editor accepted the operation but has not reported it back yet.
-    func confirmReplacement(_ replacement: String, at before: TextCursor, ifFocused: () -> Bool) -> Bool {
-        let length = replacement.utf16.count
-        let start = before.offset - length
-        let selected = TextCursor(count: before.count, offset: start, selection: length)
-        guard ifFocused(), let now = cursor(), now == before || now == selected,
-              text(at: start, length: length) == replacement else { return false }
-        if now == selected { restoreCaret(ifStillSelecting: replacement, at: before, ifFocused: ifFocused) }
-        return ifFocused() && cursor() == before
-    }
-
-    func restoreCaret(ifStillSelecting token: String, at before: TextCursor, ifFocused: () -> Bool) {
-        let length = token.utf16.count
-        let start = before.offset - length
-        let selected = TextCursor(count: before.count, offset: start, selection: length)
-        guard before.selection == 0, ifFocused(), cursor() == selected,
-              text(at: start, length: length) == token, ifFocused(), cursor() == selected else { return }
-        _ = select(before.offset, length: 0)
-    }
-
-    /// Preflight both paths before touching the selection. Never send delete
-    /// keys, use the pasteboard, or retry a text write after an error.
-    @MainActor
-    func replace(_ original: String, with replacement: String, at before: TextCursor,
-                 ifFocused: () -> Bool) -> WriteResult {
-        let length = original.utf16.count
-        let start = before.offset - length
-        guard start >= 0, (1...48).contains(length), length == replacement.utf16.count,
-              before.selection == 0, original != replacement, ifFocused(),
-              let direct = Self.canWrite(kAXSelectedTextAttribute, on: element) else { return .failed }
-        var events: (CGEvent, CGEvent)?
-        if !direct {
-            guard let pid = ownerPID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  CGPreflightPostEventAccess(), let input = Self.unicodeEvents(replacement) else { return .failed }
-            events = input
-        }
-        guard cursor() == before, text(at: start, length: length) == original,
-              ifFocused(), select(start, length: length) else { return .failed }
-
-        let selected = TextCursor(count: before.count, offset: start, selection: length)
-        guard cursor() == selected, text(at: start, length: length) == original,
-              ifFocused(), cursor() == selected else {
-            restoreCaret(ifStillSelecting: original, at: before, ifFocused: ifFocused)
-            return .failed
-        }
-        if let (down, up) = events {
-            guard let pid = ownerPID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  !IsSecureEventInputEnabled() else {
-                restoreCaret(ifStillSelecting: original, at: before, ifFocused: ifFocused)
-                return .failed
-            }
-            down.postToPid(pid)
-            up.postToPid(pid)
-            return .pending
-        }
-        let result = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
-                                                  replacement as CFString)
-        if result == .cannotComplete { return .pending }
-        guard result == .success else {
-            restoreCaret(ifStillSelecting: original, at: before, ifFocused: ifFocused)
-            return .failed
-        }
-        return confirmReplacement(replacement, at: before, ifFocused: ifFocused) ? .changed : .pending
+        // A timeout may still leave a queued selection in a renderer. The
+        // transaction waits for the exact range before it can submit text.
+        let result = AXUIElementSetAttributeValue(element, selectionAttribute as CFString, selection)
+        return result == .success || result == .cannotComplete
     }
 
     /// A single Unicode insertion, never multiple chunks. Reject truncation.

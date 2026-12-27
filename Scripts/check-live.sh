@@ -23,10 +23,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 swiftc -parse-as-library Tools/Integration/EditorProbe.swift -o "$app/Contents/MacOS/EditorProbe"
-"$app/Contents/MacOS/EditorProbe" "$@" &
-probe=$!
-sleep 0.8
-"$service" --status || true
-sleep 1.4
-"$service" --status || true
-wait "$probe"
+report="$(mktemp "${TMPDIR:-/tmp}/keyboard-native.XXXXXXXX")"
+trap 'rm -f "$report"' EXIT
+open -n -W --stdout "$report" "$app" --args "${1:---area}"
+cat "$report"
+if grep -q '^Skipped' "$report"; then exit 2; fi
+grep -q '^PASS ' "$report"
