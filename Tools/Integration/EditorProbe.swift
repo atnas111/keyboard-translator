@@ -16,6 +16,7 @@ final class EditorProbe: NSObject, NSApplicationDelegate {
     private var firstWord = false
     private var secondWord = false
     private var sourceAtStart = ""
+    private let mode = CommandLine.arguments.dropFirst().first ?? "--area"
     private let abc = "com.apple.keylayout.ABC"
     private let ru = "com.apple.keylayout.Russian"
     private var current: String {
@@ -34,22 +35,24 @@ final class EditorProbe: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "Keyboard Translator · Integration test"
-        let mode = CommandLine.arguments.dropFirst().first ?? "--area"
         let input: NSView
         switch mode {
-        case "--field", "--search":
+        case "--field", "--search", "--secure":
             let frame = NSRect(x: 20, y: 38, width: 400, height: 34)
-            let field = mode == "--search" ? NSSearchField(frame: frame) : NSTextField(frame: frame)
+            let field: NSTextField
+            if mode == "--secure" { field = NSSecureTextField(frame: frame) }
+            else if mode == "--search" { field = NSSearchField(frame: frame) }
+            else { field = NSTextField(frame: frame) }
             field.font = .systemFont(ofSize: 21)
             window.contentView?.addSubview(field)
             input = field
-        case "--area":
+        case "--area", "--fast":
             editor.isRichText = false
             editor.font = .systemFont(ofSize: 24)
             editor.textContainerInset = NSSize(width: 20, height: 20)
             window.contentView = editor
             input = editor
-        default: finish("Choose --area, --field or --search", 2)
+        default: finish("Choose --area, --field, --search, --fast or --secure", 2)
         }
         window.center()
         window.makeKeyAndOrderFront(nil)
@@ -76,6 +79,18 @@ final class EditorProbe: NSObject, NSApplicationDelegate {
         let fromABC = sourceAtStart == abc
         let latin = Array(fromABC ? "ghbdtn hello" : "hello ghbdtn")
         let cyrillic = Array(fromABC ? "привет руддщ" : "руддщ привет")
+        if mode == "--secure" {
+            // Only our synthetic fixture. Never emit text from this control.
+            let keys = fromABC ? latin : cyrillic
+            guard source == sourceAtStart, editor.string == String(keys.prefix(iteration)) else {
+                finish("FAIL protected input changed", 1)
+            }
+            if iteration == keys.count { finish("PASS protected input and source unchanged", 0) }
+            editor.insertText(String(keys[iteration]), replacementRange: editor.selectedRange())
+            iteration += 1
+            DispatchQueue.main.asyncAfter(deadline: .now()+0.12) { self.tick() }
+            return
+        }
         let expected = fromABC ? "привет hello" : "hello привет"
         let breakAt = fromABC ? 6 : 5
         if iteration > 0 {
@@ -89,12 +104,13 @@ final class EditorProbe: NSObject, NSApplicationDelegate {
             if iteration == latin.count {
                 secondWord = atExpected && source == sourceAtStart
                 let ok = firstWord && secondWord && switchedAt == (fromABC ? [3,4] : [4,3])
-                finish("Start \(fromABC ? "ABC" : "Russian"), first correct \(firstWord), both correct \(secondWord), switch positions \(switchedAt), source restored \(source == sourceAtStart)", ok ? 0 : 1)
+                finish("\(ok ? "PASS" : "FAIL") Start \(fromABC ? "ABC" : "Russian"), first correct \(firstWord), both correct \(secondWord), switch positions \(switchedAt), source restored \(source == sourceAtStart)", ok ? 0 : 1)
             }
         }
         editor.insertText(String((source == abc ? latin : cyrillic)[iteration]), replacementRange: editor.selectedRange())
         iteration += 1
-        DispatchQueue.main.asyncAfter(deadline: .now()+0.16) { self.tick() }
+        let interval = mode == "--fast" ? 0.045 : 0.16
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { self.tick() }
     }
 
     private func finish(_ summary: String, _ code: Int32) -> Never {
