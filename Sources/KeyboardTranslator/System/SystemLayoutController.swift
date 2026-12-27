@@ -24,7 +24,8 @@ final class SystemLayoutController {
     private var frontPID: pid_t?
     private var field: FocusedText?
     private var pendingEdit: DispatchWorkItem?
-    private var pendingWrite: DispatchWorkItem?
+    private var pendingWrite: UUID?
+    private var chromium = false
     private var focusCheck: Timer?
     private var editCheck: Timer?
     private var lastCheckedKeyCount: UInt32 = 0
@@ -96,7 +97,6 @@ final class SystemLayoutController {
     }
 
     private func clearWord() {
-        pendingWrite?.cancel()
         pendingWrite = nil
         run = nil
         undoShortcut.unregister()
@@ -156,6 +156,7 @@ final class SystemLayoutController {
             onStatusChange?("Paused in this app")
             return
         }
+        chromium = EditorTransport.isChromium(app)
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.1)
         application = appElement
@@ -196,7 +197,7 @@ final class SystemLayoutController {
         let focused = FocusedText.focusedElement(in: application)
         if let field, let focused, CFEqual(field.element, focused) { return }
         clearField()
-        guard let focused, let editor = FocusedText(focused), let pid = editor.ownerPID else {
+        guard let focused, let editor = FocusedText(focused, useUnicode: chromium), let pid = editor.ownerPID else {
             onStatusChange?("Waiting for a supported text field")
             return
         }
@@ -327,51 +328,33 @@ final class SystemLayoutController {
     @discardableResult
     private func replace(_ token: String, with replacement: String, target: TypingLayout,
                          in editor: FocusedText, at cursor: TextCursor, undo: Bool) -> Bool {
-        guard let run, let source = InputSources.enabled(target), isCurrent(editor, run.layout) else {
+        guard let run, let pid = frontPID, let source = InputSources.enabled(target),
+              isCurrent(editor, run.layout), token.utf16.count <= 48 else {
             clearWord()
             return false
         }
-        let stillFocused = { [weak self] in self?.isCurrent(editor, run.layout) == true }
-        let finish = { [weak self] in
-            self?.finishSwitch(to: target, source: source, original: run, replacement: replacement,
-                               undo: undo, in: editor) == true
+        let id = UUID()
+        pendingWrite = id
+        let range = NSRange(location: run.start, length: token.utf16.count)
+        let edit = EditorReplacement(using: .live(editor, pid: pid, manual: false), at: cursor,
+                                     range: range, original: token, replacement: replacement) { [weak self] in
+            guard let self, self.pendingWrite == id else { return false }
+            return self.isCurrent(editor, run.layout)
         }
-        switch editor.replace(token, with: replacement, at: cursor, ifFocused: stillFocused) {
-        case .changed:
-            return finish()
-        case .failed:
-            clearWord()
-            onStatusChange?("This field declined the edit")
-            return false
-        case .pending:
-            // A renderer or Unicode input event can finish asynchronously.
-            // Confirm the exact change before switching. Never repeat a write.
-            confirm(after: [10, 20, 40], check: {
-                editor.confirmReplacement(replacement, at: cursor, ifFocused: stillFocused)
-            }, success: { _ = finish() }, timeout: { [weak self] in
-                editor.restoreCaret(ifStillSelecting: token, at: cursor, ifFocused: stillFocused)
-                self?.clearWord()
-                self?.previous = nil
-                self?.onStatusChange?("Could not confirm the edit")
-            })
-            return true
-        }
-    }
-
-    private func confirm(after delays: ArraySlice<Int>, check: @escaping () -> Bool,
-                         success: @escaping () -> Void, timeout: @escaping () -> Void) {
-        guard let delay = delays.first else { timeout(); return }
-        let job = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+        Task { @MainActor [weak self] in
+            let changed = await edit.run()
+            guard let self, self.pendingWrite == id else { return }
             self.pendingWrite = nil
-            if check() {
-                success()
-            } else {
-                self.confirm(after: delays.dropFirst(), check: check, success: success, timeout: timeout)
+            guard changed else {
+                self.clearWord()
+                self.previous = editor.cursor()
+                self.onStatusChange?("Could not confirm the edit")
+                return
             }
+            _ = self.finishSwitch(to: target, source: source, original: run, replacement: replacement,
+                                  undo: undo, in: editor)
         }
-        pendingWrite = job
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: job)
+        return true
     }
 
     private func finishSwitch(to target: TypingLayout, source: TISInputSource, original: WordRun,

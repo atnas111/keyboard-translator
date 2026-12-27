@@ -60,8 +60,7 @@ enum LiveCorrectionPolicy {
 }
 
 struct FocusedText {
-    enum WriteResult { case changed, pending, failed }
-
+    let useUnicode: Bool
     let element: AXUIElement
     private let selectionAttribute: String
 
@@ -78,7 +77,8 @@ struct FocusedText {
         return (result as! AXUIElement)
     }
 
-    init?(_ element: AXUIElement) {
+    init?(_ element: AXUIElement, useUnicode: Bool = false) {
+        self.useUnicode = useUnicode
         self.element = element
         AXUIElementSetMessagingTimeout(element, 0.1)
         let names = [kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute]
@@ -197,72 +197,6 @@ struct FocusedText {
         guard let value = AXValueCreate(.cfRange, &range) else { return false }
         let selection: CFTypeRef = selectionAttribute == kAXSelectedTextRangeAttribute ? value : [value] as CFArray
         return AXUIElementSetAttributeValue(element, selectionAttribute as CFString, selection) == .success
-    }
-
-    // Once a write has been attempted, re-read only. An AX timeout can mean
-    // the editor accepted the operation but has not reported it back yet.
-    func confirmReplacement(_ replacement: String, at before: TextCursor, ifFocused: () -> Bool) -> Bool {
-        let length = replacement.utf16.count
-        let start = before.offset - length
-        let selected = TextCursor(count: before.count, offset: start, selection: length)
-        guard ifFocused(), let now = cursor(), now == before || now == selected,
-              text(at: start, length: length) == replacement else { return false }
-        if now == selected { restoreCaret(ifStillSelecting: replacement, at: before, ifFocused: ifFocused) }
-        return ifFocused() && cursor() == before
-    }
-
-    func restoreCaret(ifStillSelecting token: String, at before: TextCursor, ifFocused: () -> Bool) {
-        let length = token.utf16.count
-        let start = before.offset - length
-        let selected = TextCursor(count: before.count, offset: start, selection: length)
-        guard before.selection == 0, ifFocused(), cursor() == selected,
-              text(at: start, length: length) == token, ifFocused(), cursor() == selected else { return }
-        _ = select(before.offset, length: 0)
-    }
-
-    /// Preflight both paths before touching the selection. Never send delete
-    /// keys, use the pasteboard, or retry a text write after an error.
-    @MainActor
-    func replace(_ original: String, with replacement: String, at before: TextCursor,
-                 ifFocused: () -> Bool) -> WriteResult {
-        let length = original.utf16.count
-        let start = before.offset - length
-        guard start >= 0, (1...48).contains(length), length == replacement.utf16.count,
-              before.selection == 0, original != replacement, ifFocused(),
-              let direct = Self.canWrite(kAXSelectedTextAttribute, on: element) else { return .failed }
-        var events: (CGEvent, CGEvent)?
-        if !direct {
-            guard let pid = ownerPID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  CGPreflightPostEventAccess(), let input = Self.unicodeEvents(replacement) else { return .failed }
-            events = input
-        }
-        guard cursor() == before, text(at: start, length: length) == original,
-              ifFocused(), select(start, length: length) else { return .failed }
-
-        let selected = TextCursor(count: before.count, offset: start, selection: length)
-        guard cursor() == selected, text(at: start, length: length) == original,
-              ifFocused(), cursor() == selected else {
-            restoreCaret(ifStillSelecting: original, at: before, ifFocused: ifFocused)
-            return .failed
-        }
-        if let (down, up) = events {
-            guard let pid = ownerPID, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  !IsSecureEventInputEnabled() else {
-                restoreCaret(ifStillSelecting: original, at: before, ifFocused: ifFocused)
-                return .failed
-            }
-            down.postToPid(pid)
-            up.postToPid(pid)
-            return .pending
-        }
-        let result = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString,
-                                                  replacement as CFString)
-        if result == .cannotComplete { return .pending }
-        guard result == .success else {
-            restoreCaret(ifStillSelecting: original, at: before, ifFocused: ifFocused)
-            return .failed
-        }
-        return confirmReplacement(replacement, at: before, ifFocused: ifFocused) ? .changed : .pending
     }
 
     /// A single Unicode insertion, never multiple chunks. Reject truncation.
