@@ -130,10 +130,21 @@ struct EditorReplacement {
     }
 }
 
-/// Chromium can advertise writable AXSelectedText without implementing the
-/// corresponding operation in its web renderer. Choose a single transport
-/// before modifying the selection. No clipboard, delete keys or repeat writes.
+/// Chromium and WebKit can advertise writable AXSelectedText without
+/// implementing the corresponding operation in their web renderer.
 enum EditorTransport {
+    static func isWebKitRenderer(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id == "com.apple.WebKit.WebContent" || id.hasPrefix("com.apple.WebKit.WebContent.")
+    }
+
+    static func canTarget(host: pid_t, active: pid_t?, owner: pid_t?, originalOwner: pid_t?,
+                          webContent: Bool, hostFocusMatches: Bool) -> Bool {
+        guard host > 0, active == host, let owner, owner > 0, owner == originalOwner,
+              hostFocusMatches else { return false }
+        return owner == host || webContent
+    }
+
     static func usesChromium(bundleID: String, electron: Bool) -> Bool {
         let id = bundleID.lowercased()
         return electron || ["com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac",
@@ -150,6 +161,20 @@ enum EditorTransport {
 }
 
 private extension FocusedText {
+    /// Keyboard input goes only to the foreground UI process. The renderer
+    /// can own the AX field, but must never become the input destination.
+    @MainActor
+    func canTargetHost(_ pid: pid_t) -> Bool {
+        guard !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        let host = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(host, 0.1)
+        guard let focused = Self.focusedElement(in: host) else { return false }
+        return EditorTransport.canTarget(host: pid, active: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                         owner: ownerPID, originalOwner: observedOwner, webContent: isWebContent,
+                                         hostFocusMatches: CFEqual(focused, element))
+    }
+
     @MainActor
     func prepareWrite(_ text: String, targetPID: pid_t, manual: Bool) -> (() -> Bool)? {
         let direct = Self.canWrite(kAXSelectedTextAttribute, on: element)
@@ -160,11 +185,10 @@ private extension FocusedText {
                 return result == .success || result == .cannotComplete
             }
         }
-        guard useUnicode || direct == false, ownerPID == targetPID, CGPreflightPostEventAccess(),
+        guard useUnicode || direct == false, canTargetHost(targetPID), CGPreflightPostEventAccess(),
               let (down, up) = Self.unicodeEvents(text, manual: manual) else { return nil }
         return {
-            guard !IsSecureEventInputEnabled(), ownerPID == targetPID,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return false }
+            guard canTargetHost(targetPID) else { return false }
             down.postToPid(targetPID)
             up.postToPid(targetPID)
             return true

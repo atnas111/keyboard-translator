@@ -69,9 +69,11 @@ enum LiveCorrectionPolicy {
 }
 
 struct FocusedText {
-    let useUnicode: Bool
     let element: AXUIElement
     private let selectionAttribute: String
+    private(set) var useUnicode = false
+    private(set) var isWebContent = false
+    private(set) var observedOwner: pid_t?
 
     var ownerPID: pid_t? {
         var pid: pid_t = 0
@@ -87,13 +89,34 @@ struct FocusedText {
     }
 
     init?(_ element: AXUIElement, useUnicode: Bool = false) {
-        self.useUnicode = useUnicode
         self.element = element
         AXUIElementSetMessagingTimeout(element, 0.1)
         let names = [kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute]
         guard let writable = names.first(where: { Self.canWrite($0, on: element) == true }) else { return nil }
         selectionAttribute = writable
-        guard cursor() != nil else { return nil }
+        guard cursor() != nil, let owner = ownerPID else { return nil }
+        observedOwner = owner
+        isWebContent = Self.insideWebArea(element) ||
+            EditorTransport.isWebKitRenderer(NSRunningApplication(processIdentifier: owner)?.bundleIdentifier)
+        self.useUnicode = useUnicode || isWebContent
+    }
+
+    /// Safari and embedded WKWebViews expose remote WebContent elements.
+    /// Walk roles only, once per focus change. Never request a page's value.
+    private static func insideWebArea(_ element: AXUIElement) -> Bool {
+        var node = element
+        for _ in 0..<24 {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+            node = value as! AXUIElement
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role) == .success,
+                  let name = role as? String else { return false }
+            if name == "AXWebArea" { return true }
+            if name == kAXWindowRole || name == kAXApplicationRole { break }
+        }
+        return false
     }
 
     /// Missing setter support and a timeout are different. An ambiguous AX

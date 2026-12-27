@@ -86,9 +86,24 @@ final class WebEditorProbe: NSObject, NSApplicationDelegate, WKNavigationDelegat
         try await Task.sleep(for: .milliseconds(350))
         _ = try await page("""
         document.getElementById(field + '-reset').click();
+        const stats = { selections: 0, externalChanges: 0 };
+        el.probeStats = stats;
+        const record = () => {
+            if (document.activeElement !== el) return;
+            const selected = el.isContentEditable
+                ? !getSelection().isCollapsed : el.selectionStart !== el.selectionEnd;
+            if (selected) stats.selections++;
+        };
+        document.addEventListener('selectionchange', record);
+        el.addEventListener('select', record);
+        el.addEventListener('input', () => {
+            if (!el.probeInserting) stats.externalChanges++;
+        });
         return {inactive: document.activeElement !== el};
         """)
-        try await Task.sleep(for: .milliseconds(850))
+        // WebKit exposes the web process accessibility tree after navigation.
+        // Measure the initial attachment separately from typing responses.
+        try await Task.sleep(for: .milliseconds(2300))
         let initial = source()
         let fromABC = initial == abc
         let latin = Array(fromABC ? "ghbdtn hello" : "hello ghbdtn")
@@ -106,7 +121,10 @@ final class WebEditorProbe: NSObject, NSApplicationDelegate, WKNavigationDelegat
             let key = String(source() == abc ? latin[index] : cyrillic[index])
             let insert = try await page("""
             if (document.activeElement !== el) return {inactive: true};
-            return {inserted: document.execCommand('insertText', false, key)};
+            el.probeInserting = true;
+            const inserted = document.execCommand('insertText', false, key);
+            el.probeInserting = false;
+            return {inserted};
             """, key: key)
             guard insert["inserted"] as? Bool == true else { finish("ERROR WebKit rejected insertText", 1) }
             try await Task.sleep(for: .milliseconds(180))
@@ -125,7 +143,7 @@ final class WebEditorProbe: NSObject, NSApplicationDelegate, WKNavigationDelegat
               end = start + range.toString().length;
             }
             if (field === 'controlled') document.getElementById('controlled-redraw').click();
-            return {text: text.replaceAll('\\u00a0', ' '), start, end,
+            return {text: text.replaceAll('\\u00a0', ' '), start, end, ...el.probeStats,
                     synced: field !== 'controlled' || el.value === text};
             """)
             let n = index + 1
@@ -143,7 +161,9 @@ final class WebEditorProbe: NSObject, NSApplicationDelegate, WKNavigationDelegat
             if n == latin.count { bothCorrect = matches && current == initial }
             // Report only positions and assertions, never document text.
             print("key", n, current == abc ? "ABC" : "Russian", "range", start, end,
-                  "expected prefix", matches, "state synced", synced)
+                  "expected prefix", matches, "state synced", synced,
+                  "selections", result["selections"] as? Int ?? -1,
+                  "external input events", result["externalChanges"] as? Int ?? -1)
             if start != end { break } // Do not type over a stranded selection.
         }
         let passed = firstCorrect && bothCorrect && stateSynced && caretOK

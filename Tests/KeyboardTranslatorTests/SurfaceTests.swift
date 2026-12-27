@@ -3,6 +3,28 @@ import Testing
 @testable import KeyboardTranslator
 
 struct SurfaceTests {
+    @Test func onlyTheVerifiedForegroundHostMayReceiveWebInput() {
+        func allowed(_ active: pid_t?, _ owner: pid_t?, _ original: pid_t?, web: Bool, focus: Bool) -> Bool {
+            EditorTransport.canTarget(host: 11, active: active, owner: owner, originalOwner: original,
+                                      webContent: web, hostFocusMatches: focus)
+        }
+        #expect(allowed(11, 11, 11, web: false, focus: true))
+        #expect(allowed(11, 22, 22, web: true, focus: true))
+        #expect(!allowed(11, 22, 22, web: false, focus: true))
+        #expect(!allowed(11, 22, 22, web: true, focus: false))
+        #expect(!allowed(11, 23, 22, web: true, focus: true))
+        #expect(!allowed(22, 22, 22, web: true, focus: true))
+        #expect(!allowed(nil, nil, nil, web: true, focus: true))
+    }
+
+    @Test func recognizesRemoteWebKitFieldsWithoutTreatingAllOfSafariAsWebContent() {
+        #expect(EditorTransport.isWebKitRenderer("com.apple.WebKit.WebContent"))
+        #expect(EditorTransport.isWebKitRenderer("com.apple.WebKit.WebContent.Development"))
+        #expect(!EditorTransport.isWebKitRenderer("com.apple.WebKit.WebContentLookalike"))
+        #expect(!EditorTransport.isWebKitRenderer("com.apple.Safari"))
+        #expect(!EditorTransport.isWebKitRenderer(nil))
+    }
+
     private func point(_ position: Int, in length: Int) -> TextCursor {
         TextCursor(count: length, offset: position, selection: 0)
     }
