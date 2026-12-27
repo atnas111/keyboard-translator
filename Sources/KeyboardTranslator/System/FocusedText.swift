@@ -13,14 +13,22 @@ struct TextCursor: Equatable {
         case reset
     }
 
-    func edit(since previous: TextCursor?) -> Edit {
+    func edit(since previous: TextCursor?, recentKeyDowns: UInt32 = 0) -> Edit {
         guard let old = previous else { return .reset }
         if self == old { return .duplicate }
-        // A multi-character paste and several edits batched by the host look
-        // identical in AX. Leave both alone instead of rewriting pasted text.
-        guard selection == 0, old.selection == 0, count - 1 == old.count, offset - 1 == old.offset
+        let delta = count - old.count
+        // A renderer can combine several keystrokes into one snapshot. Do
+        // not treat a paste or an arbitrary value change as a burst of keys.
+        guard selection == 0, old.selection == 0, (1...4).contains(delta),
+              offset - old.offset == delta, delta == 1 || recentKeyDowns == UInt32(delta)
         else { return .reset }
         return .insertion(at: old.offset)
+    }
+
+    func isPartialUpdate(since previous: TextCursor?) -> Bool {
+        guard let old = previous, selection == 0, old.selection == 0 else { return false }
+        return (count == old.count + 1 && offset == old.offset)
+            || (count == old.count && offset == old.offset + 1)
     }
 
     /// Only read a bounded active word and at most one neighboring UTF-16
@@ -44,7 +52,7 @@ enum LiveCorrectionPolicy {
     }
 
     static func permits(role: String, subrole: String?, protected: Bool, editable: Bool? = nil,
-                        identifier: String? = nil) -> Bool {
+                        identifier: String? = nil, webRole: String? = nil) -> Bool {
         guard !protected, editable != false else { return false }
         let description = ((subrole ?? "") + " " + (identifier ?? "")).lowercased()
         guard !["password", "securetextfield", "terminal", "xterm"].contains(where: description.contains)
@@ -53,7 +61,8 @@ enum LiveCorrectionPolicy {
         case kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXSearchFieldSubrole: return true
         // Some contenteditable widgets expose an editable group. Never treat
         // an arbitrary web page or document as a text editor.
-        case kAXGroupRole, "AXWebArea": return editable == true
+        case kAXGroupRole: return editable == true || webRole == "textbox" || webRole == "searchbox"
+        case "AXWebArea": return editable == true
         default: return false
         }
     }
@@ -101,7 +110,7 @@ struct FocusedText {
     private static let attributes = [
         kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", kAXFocusedAttribute,
         kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute,
-        "AXEditable", kAXIdentifierAttribute
+        "AXEditable", kAXIdentifierAttribute, "AXDOMIdentifier", "AXARIARole"
     ]
 
     /// Check security, focus and caret in one round trip. Some providers only
@@ -154,7 +163,9 @@ struct FocusedText {
               LiveCorrectionPolicy.permits(role: role, subrole: fields[kAXSubroleAttribute] as? String,
                                            protected: fields["AXProtectedContent"] as? Bool == true,
                                            editable: fields["AXEditable"] as? Bool,
-                                           identifier: fields[kAXIdentifierAttribute] as? String),
+                                           identifier: [fields[kAXIdentifierAttribute], fields["AXDOMIdentifier"]]
+                                               .compactMap { $0 as? String }.joined(separator: " "),
+                                           webRole: fields["AXARIARole"] as? String),
               fields[kAXFocusedAttribute] as? Bool == true,
               let count = fields[kAXNumberOfCharactersAttribute] as? Int else { return nil }
         var range = decodeRange(fields[kAXSelectedTextRangeAttribute])

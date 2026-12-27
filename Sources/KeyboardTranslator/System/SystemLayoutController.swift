@@ -29,6 +29,8 @@ final class SystemLayoutController {
     private var focusCheck: Timer?
     private var editCheck: Timer?
     private var lastCheckedKeyCount: UInt32 = 0
+    private var baselineKeyCount: UInt32 = 0
+    private var retryIndex = 0
     private var previous: TextCursor?
     private var run: WordRun?
     private var manualEdit: UUID?
@@ -108,6 +110,7 @@ final class SystemLayoutController {
         editCheck = nil
         pendingEdit?.cancel()
         pendingEdit = nil
+        retryIndex = 0
         clearWord()
         previous = nil
         if let field, let observer = helperObserver ?? appObserver {
@@ -160,6 +163,10 @@ final class SystemLayoutController {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.1)
         application = appElement
+        // Querying the application role starts Chromium's accessibility
+        // bridge before the first focused-element request.
+        var role: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(appElement, kAXRoleAttribute as CFString, &role)
         // Electron supports this opt-in to publish the editable AX tree.
         // Set it only on hosts that advertise the writable attribute.
         let manual = "AXManualAccessibility" as CFString
@@ -210,15 +217,17 @@ final class SystemLayoutController {
         // Reconcile once after a new key if the editor hasn't notified us.
         // The aggregate counter gives no information about which key was typed.
         lastCheckedKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+        baselineKeyCount = lastCheckedKeyCount
         editCheck = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                guard self.pendingEdit == nil && self.manualEdit == nil && self.pendingWrite == nil else { return }
                 let count = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
                 guard count != self.lastCheckedKeyCount else { return }
                 let elapsed = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
                 guard elapsed >= 0.008 else { return }
                 self.lastCheckedKeyCount = count
-                self.processEdit()
+                self.processEdit(afterKey: true)
             }
         }
         onStatusChange?("Ready in the focused text field")
@@ -242,27 +251,62 @@ final class SystemLayoutController {
         DispatchQueue.main.async(execute: job)
     }
 
-    private func processEdit() {
+    // Some AX providers publish cursor and value changes separately. Keep the
+    // last consistent baseline until the next snapshot instead of losing a key.
+    @discardableResult
+    private func retrySnapshot() -> Bool {
+        let delays = [5, 12, 24, 45]
+        guard retryIndex < delays.count, pendingEdit == nil else { retryIndex = 0; return false }
+        let delay = delays[retryIndex]
+        retryIndex += 1
+        let job = DispatchWorkItem { [weak self] in
+            self?.pendingEdit = nil
+            self?.processEdit(afterKey: true)
+        }
+        pendingEdit = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: job)
+        return true
+    }
+
+    private func processEdit(afterKey: Bool = false) {
         guard isRunning, let field, pendingWrite == nil, manualEdit == nil, let frontPID,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
         guard let cursor = field.cursor() else {
+            if !IsSecureEventInputEnabled(), retrySnapshot() { return }
             clearField()
             return
         }
-        let edit = cursor.edit(since: previous)
-        previous = cursor
-        if edit == .duplicate { return }
-        lastCheckedKeyCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+        let count = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+        let edit = cursor.edit(since: previous, recentKeyDowns: count &- baselineKeyCount)
+        if edit == .duplicate {
+            if afterKey && retrySnapshot() { return }
+            retryIndex = 0
+            return
+        }
+        if cursor.isPartialUpdate(since: previous), retrySnapshot() { return }
+        func acceptSnapshot() {
+            previous = cursor
+            retryIndex = 0
+            lastCheckedKeyCount = count
+            baselineKeyCount = count
+        }
         guard case let .insertion(at: offset) = edit, let layout = InputSources.current,
               NSEvent.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            acceptSnapshot()
             clearWord()
             return
         }
         if run?.layout != layout { clearWord() }
         let start = run?.start ?? offset
-        guard let token = field.isolatedWord(from: start, to: cursor),
-              KeyboardMapping.layout(of: token) == layout,
-              run == nil || run?.fingerprint == String(token.dropLast()).hashValue else {
+        guard let token = field.isolatedWord(from: start, to: cursor) else {
+            if run != nil, retrySnapshot() { return }
+            acceptSnapshot()
+            clearWord()
+            return
+        }
+        acceptSnapshot()
+        guard KeyboardMapping.layout(of: token) == layout,
+              run == nil || run?.fingerprint == String(token.dropLast(cursor.offset - offset)).hashValue else {
             clearWord()
             return
         }
@@ -281,6 +325,7 @@ final class SystemLayoutController {
               isCurrent(editor, layout) else { return }
         pendingEdit?.cancel()
         pendingEdit = nil
+        retryIndex = 0
         clearWord()
         let token = UUID()
         manualEdit = token
