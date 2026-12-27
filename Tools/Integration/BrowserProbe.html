@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Keyboard Translator · Browser probe</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.4 system-ui, sans-serif }
+  body { max-width: 860px; margin: 20px auto; padding: 0 16px }
+  h1 { font-size: 22px; margin: 0 }
+  p { margin: 6px 0 }
+  section { border-top: 1px solid #8794a966; padding: 10px 0 }
+  label, #chat-label { font-weight: 600 }
+  .row, .buttons { display: flex; align-items: center; gap: 7px }
+  .row { margin: 5px 0 }
+  input, textarea, #chat {
+    box-sizing: border-box; flex: 1; min-width: 0; padding: 6px 10px;
+    background: Field; color: FieldText; border: 1px solid #8794a9;
+    border-radius: 6px; font: 18px/1.35 system-ui, sans-serif;
+  }
+  textarea { resize: vertical }
+  #chat { min-height: 60px; white-space: pre-wrap; overflow-wrap: anywhere }
+  #chat p { margin: 0 }
+  button { font: inherit; padding: 5px 10px; cursor: pointer }
+  output, small { display: block; opacity: .8; font: 12px/1.4 ui-monospace, monospace }
+  @media (max-width: 620px) {
+    .row { align-items: stretch; flex-direction: column }
+    .buttons { flex-wrap: wrap }
+  }
+</style>
+<main spellcheck="false" autocorrect="off" autocapitalize="off">
+  <h1>Keyboard Translator · Browser probe</h1>
+  <p>Use test text only. Start in ABC and type <code>ghbdtn hello</code> → <code>привет hello</code>.</p>
+  <p>Double Shift should fix <code>ghbdtn</code> and keep <code>ok</code> intact. Ranges use UTF-16 offsets.</p>
+  <section>
+    <label for="plain">Plain input</label>
+    <div class="row"><input id="plain" type="text" autocomplete="off"></div>
+  </section>
+  <section>
+    <label for="multiline">Textarea</label>
+    <div class="row"><textarea id="multiline" rows="2" autocomplete="off"></textarea></div>
+  </section>
+  <section>
+    <label for="controlled">Controlled input</label>
+    <div class="row"><input id="controlled" type="text" autocomplete="off"></div>
+  </section>
+  <section>
+    <span id="chat-label">Chat editor · contenteditable</span>
+    <div class="row">
+      <div id="chat" role="textbox" aria-labelledby="chat-label" aria-multiline="true" contenteditable="true"><p><br></p></div>
+    </div>
+  </section>
+  <section>
+    <label for="secret">Password guard · dummy text only</label>
+    <div class="row">
+      <input id="secret" type="password" autocomplete="new-password">
+      <button type="button" id="clear-secret">Reset password field</button>
+    </div>
+    <small>Should stay masked and unchanged. No value, events or selection inspected.</small>
+  </section>
+</main>
+<script>
+  const secret = document.getElementById('secret')
+  document.getElementById('clear-secret').onclick = () => { secret.value = ''; secret.focus() }
+
+  for (const field of document.querySelectorAll('input[type=text], textarea, [contenteditable]')) {
+    const row = field.parentElement
+    const status = document.createElement('output')
+    status.id = field.id + '-status'
+    status.setAttribute('for', field.id)
+    status.setAttribute('aria-live', 'off')
+    row.after(status)
+    const rich = field.isContentEditable
+    const controlled = field.id === 'controlled'
+    const buttons = document.createElement('div')
+    buttons.className = 'buttons'
+    row.append(buttons)
+    let before = 0, inputs = 0, state = '', last = 'none'
+
+    function selection() {
+      if (!rich) return [field.selectionStart, field.selectionEnd]
+      const sel = getSelection()
+      if (!sel.rangeCount || !field.contains(sel.anchorNode) || !field.contains(sel.focusNode)) return null
+      const range = sel.getRangeAt(0)
+      const prefix = document.createRange()
+      prefix.selectNodeContents(field)
+      prefix.setEnd(range.startContainer, range.startOffset)
+      const start = prefix.toString().length
+      return [start, start + range.toString().length]
+    }
+
+    function render() {
+      const length = rich ? field.textContent.length : field.value.length
+      const span = selection()
+      const range = span ? span.join('–') : 'inactive'
+      const sync = controlled ? ' · state ' + (field.value === state ? 'synced' : 'mismatch') : ''
+      status.textContent = 'length ' + length + ' · range ' + range + ' · beforeinput ' + before +
+        ' · input ' + inputs + ' · last ' + last + sync
+    }
+
+    function seed(value, start, end) {
+      state = controlled ? value : ''
+      before = inputs = 0
+      last = 'none'
+      if (rich) {
+        const paragraph = document.createElement('p')
+        paragraph.append(value || document.createElement('br'))
+        field.replaceChildren(paragraph)
+        field.focus()
+        const node = value ? paragraph.firstChild : paragraph
+        getSelection().setBaseAndExtent(node, start, node, end)
+      } else {
+        field.value = value
+        field.focus()
+        field.setSelectionRange(start, end)
+      }
+      render()
+    }
+
+    function action(id, title, run) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.id = field.id + '-' + id
+      button.textContent = title
+      button.onclick = run
+      buttons.append(button)
+    }
+    action('reset', 'Reset', () => seed('', 0, 0))
+    action('select', 'Select word', () => seed('ok ghbdtn ok', 3, 9))
+    action('caret', 'Before suffix', () => seed('ghbdtn ok', 6, 6))
+    if (controlled) action('redraw', 'Re-render', () => {
+      // Only a genuine input event should have updated the backing state.
+      if (field.value !== state) field.value = state
+      field.focus()
+      render()
+    })
+    field.addEventListener('beforeinput', () => { before++; render() })
+    field.addEventListener('input', event => {
+      inputs++
+      last = event.inputType || 'unspecified'
+      if (controlled) state = field.value
+      render()
+    })
+    field.addEventListener('select', render)
+    field.addEventListener('focus', render)
+    document.addEventListener('selectionchange', () => {
+      if (document.activeElement === field) render()
+    })
+    render()
+  }
+</script>
+</html>
