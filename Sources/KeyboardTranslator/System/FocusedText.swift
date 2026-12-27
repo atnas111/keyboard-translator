@@ -207,7 +207,10 @@ struct FocusedText {
         var range = CFRange(location: location, length: length)
         guard let value = AXValueCreate(.cfRange, &range) else { return false }
         let selection: CFTypeRef = selectionAttribute == kAXSelectedTextRangeAttribute ? value : [value] as CFArray
-        return AXUIElementSetAttributeValue(element, selectionAttribute as CFString, selection) == .success
+        // A timeout may still leave a queued selection in a renderer. The
+        // transaction waits for the exact range before it can submit text.
+        let result = AXUIElementSetAttributeValue(element, selectionAttribute as CFString, selection)
+        return result == .success || result == .cannotComplete
     }
 
     /// A single Unicode insertion, never multiple chunks. Reject truncation.

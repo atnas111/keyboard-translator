@@ -90,19 +90,23 @@ struct EditorReplacement {
               matches(original), let submit = access.prepare(replacement),
               isCurrent(), access.cursor() == initial else { return false }
 
-        if initial != selected {
-            guard access.select(range) else { return false }
-            let ready = await waitFor {
-                guard let now = access.cursor() else { return .waiting }
-                if now == initial { return .waiting }
-                guard now == selected else { return .conflict }
-                return .ready
+        if initial != selected && !access.select(range) { return false }
+        var conflicted = false
+        let selectionReady = {
+            guard let now = access.cursor() else { return Observation.waiting }
+            if now == initial && initial != selected { return .waiting }
+            guard now == selected else { conflicted = true; return .conflict }
+            guard let actual = access.read(range) else { return .waiting }
+            guard actual.utf16.elementsEqual(original.utf16) else { conflicted = true; return .conflict }
+            return .ready
+        }
+        guard await waitFor(selectionReady) else {
+            // A very delayed renderer may still acknowledge our selection.
+            // In this grace period we only collapse it, never insert text.
+            if initial != selected, !conflicted, isCurrent(), await waitFor(selectionReady) {
+                _ = await restore(ifMatching: original)
             }
-            guard ready else {
-                // A late selection is safe to collapse only while it is ours.
-                if isCurrent(), access.cursor() == selected { _ = await restore(ifMatching: original) }
-                return false
-            }
+            return false
         }
 
         guard isCurrent(), access.cursor() == selected, matches(original),

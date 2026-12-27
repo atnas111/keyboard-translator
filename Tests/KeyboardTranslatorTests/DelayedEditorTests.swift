@@ -16,6 +16,8 @@ private final class DelayedEditor {
     var ownsEdit = true
     var missingCursorAfterSelection = false
     var missingCursorAfterSubmission = false
+    var staleSelectionReads = 0
+    var missingTextReads = 0
     var onSelection: ((DelayedEditor) -> Void)?
     private var cursorUnavailable = false
     private(set) var selections: [NSRange] = []
@@ -53,9 +55,17 @@ private final class DelayedEditor {
         let access = ManualCorrection.Access(
             cursor: { [self] in
                 guard !cursorUnavailable else { return nil }
+                if staleSelectionReads > 0, selection.length > 0 {
+                    staleSelectionReads -= 1
+                    return TextCursor(count: text.utf16.count, offset: NSMaxRange(selection), selection: 0)
+                }
                 return TextCursor(count: text.utf16.count, offset: selection.location, selection: selection.length)
             },
             read: { [self] range in
+                if missingTextReads > 0, selection.length > 0 {
+                    missingTextReads -= 1
+                    return nil
+                }
                 guard NSMaxRange(range) <= text.utf16.count else { return nil }
                 return (text as NSString).substring(with: range)
             },
@@ -78,6 +88,25 @@ private final class DelayedEditor {
 
 @MainActor
 struct DelayedEditorTests {
+    @Test func lateSelectionIsCollapsedWithoutAnOutOfDateWrite() async {
+        let editor = DelayedEditor()
+        editor.staleSelectionReads = 7
+        let result = await editor.run()
+        #expect(result == nil)
+        #expect(editor.writes == 0)
+        #expect(editor.text == "ghbdtn tail")
+        #expect(editor.selection == NSRange(location: 6, length: 0))
+    }
+
+    @Test func waitsForRangeContentsAfterTheSelectionArrives() async {
+        let editor = DelayedEditor()
+        editor.missingTextReads = 2
+        let result = await editor.run()
+        #expect(result == .russian)
+        #expect(editor.writes == 1)
+        #expect(editor.text == "привет tail")
+    }
+
     @Test func waitsForSelectionAndRestoresCaretWhenEditorKeepsReplacementSelected() async {
         let editor = DelayedEditor()
         editor.submission = .keepSelected
