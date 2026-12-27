@@ -181,7 +181,15 @@ struct FocusedText {
 
     func cursor() -> TextCursor? {
         guard !IsSecureEventInputEnabled(), let fields = attributes() else { return nil }
-        return Self.decodeCursor(fields)
+        guard let cursor = Self.decodeCursor(fields) else { return nil }
+        // A Chromium contenteditable commonly starts as <p><br></p>. Its
+        // placeholder can count as a character even with the caret at zero.
+        // Replacing that break with the first letter is a real insertion.
+        if useUnicode, cursor.count == 1, cursor.offset == 0, cursor.selection == 0,
+           let placeholder = text(at: 0, length: 1), placeholder == "\n" || placeholder == "\u{2028}" {
+            return TextCursor(count: 0, offset: 0, selection: 0)
+        }
+        return cursor
     }
 
     func isolatedWord(from start: Int, to cursor: TextCursor) -> String? {
